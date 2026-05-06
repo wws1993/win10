@@ -1,9 +1,15 @@
 /** 音频开关本地缓存键。 */
 const AUDIO_ENABLED_KEY = 'audio_enabled';
-/** 成功页入场音效资源路径；音频文件后补时只需改这里。 */
-const SUCCESS_INTRO_AUDIO_SRC = 'audio/result-success-enter.mp3';
-/** 失败页入场音效资源路径；音频文件后补时只需改这里。 */
-const FAIL_INTRO_AUDIO_SRC = 'audio/result-fail-enter.mp3';
+/** 背景音乐资源路径；轻快循环，适合首页和关卡常驻播放。 */
+const BGM_AUDIO_SRC = 'audio/bgm-clean-loop.wav';
+/** 点击音效资源路径；用于按钮和可交互入口反馈。 */
+const CLICK_AUDIO_SRC = 'audio/sfx-click.wav';
+/** 结算音效资源路径；用于胜负切换前的轻提示。 */
+const RESULT_AUDIO_SRC = 'audio/sfx-result.wav';
+/** 成功页入场音效资源路径；用于通关时的上扬反馈。 */
+const SUCCESS_INTRO_AUDIO_SRC = 'audio/sfx-success.wav';
+/** 失败页入场音效资源路径；用于失败时的柔和下行反馈。 */
+const FAIL_INTRO_AUDIO_SRC = 'audio/sfx-fail.wav';
 
 /** 全局音频管理：负责背景音乐、按钮音效、结算音效和静音状态。 */
 export default class AudioManager {
@@ -15,11 +21,11 @@ export default class AudioManager {
     /** 当前背景音乐标识。 */
     this.currentBgm = 'bgm';
     /** 背景音乐实例。 */
-    this._bgm = this._createAudio('audio/game-bgm-cuter.mp3', true, 0.42);
+    this._bgm = this._createOptionalAudio(BGM_AUDIO_SRC, true, 0.42);
     /** 点击、结算与结果页入场音效实例。 */
     this._effects = {
-      click: this._createAudio('audio/bullet.mp3', false, 0.7),
-      result: this._createAudio('audio/boom.mp3', false, 0.82),
+      click: this._createOptionalAudio(CLICK_AUDIO_SRC, false, 0.7),
+      result: this._createOptionalAudio(RESULT_AUDIO_SRC, false, 0.82),
       successIntro: this._createOptionalAudio(SUCCESS_INTRO_AUDIO_SRC, false, 0.88),
       failIntro: this._createOptionalAudio(FAIL_INTRO_AUDIO_SRC, false, 0.88),
     };
