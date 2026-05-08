@@ -29,7 +29,7 @@
   "compileType": "game",
   "libVersion": "latest",
   "appid": "wxd58681853e2c02f8",
-  "projectname": "quickstart",
+  "projectname": "快乐大扫除",
   "condition": {
     "search": {
       "current": -1,

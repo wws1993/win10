@@ -1,364 +1,398 @@
-﻿import {
-  THEME,
-  detRand01,
-  drawAppBackground,
-  drawCoinIcon,
-  drawPrimaryButton,
-  drawRobot,
-  drawSoftCard,
-  fillRoundRect,
-  nowMs,
-} from '../uiTheme';
-import { HOME_COIN_BAR_RIGHT_INSET, PAGE_CONTENT_TOP } from '../render';
-import { getSkinById } from '../skins/skinData';
+import { getMaxUnlockedLevel, getCoins } from '../systems/saveManager';
+import { getActiveGameBrand } from '../config/gameBranding';
+import * as Render from '../render';
+import * as HomeMapArt from './homeMapArt';
 
-/** 开发入口：需在标题区域内连续点击次数 */
-const DEV_TITLE_TAP_TARGET = 5;
-/** 连续点击标题的超时间隔（毫秒），超时则从 1 重新开始计数 */
-const DEV_TITLE_TAP_RESET_MS = 2000;
+/** 主页：藤蔓地图惯性滑动 + 松手阻尼；拖拽时紧跟手指；关卡序号胶囊。 */
 
-/** 首页头部行高：标题命中区和金币条统一底部对齐。 */
-const HEADER_ROW_H = 42;
+/** 超前绘制的锁定房间个数（前路预览）；另加 `_tailExtra` 按需扩展以实现无限下拉 */
+const LOCK_PREVIEW = 8;
 
-/** 判断坐标是否落入矩形。 */
-function hitRect(x, y, rect) {
-  return x >= rect.x && x <= rect.x + rect.w && y >= rect.y && y <= rect.y + rect.h;
-}
+/** 视口下端距地图内容末梢不足此步数时，追加一串虚拟后续关 */
+const TAIL_CHUNK_LEVELS = 28;
 
-/** 将数值限制在给定区间。 */
-function clamp(v, min, max) {
-  return Math.max(min, Math.min(max, v));
-}
+/** 距离内容底还有多少步高时触发追加 */
+const TAIL_EXPAND_MARGIN_STEPS = 5;
 
-/** 首页：展示主视觉、开始入口和轻量功能入口。 */
+/** 惯性速度指数衰减（等价约 0.4～1s 内停）：pow(BASE_FLING_DRAG, dt*60) */
+const BASE_FLING_DRAG = 0.9915;
+
+/** 低于该速度(px/s)则停止惯性积分 */
+const FLING_STOP_EPS = 0.75;
+
+/** 惯性结束后绘制层向 `_scrollY` 贴合的插值速率 */
+const SCROLL_DRAW_LERP = 42;
+
+/** 松手时对惯性初速度的倍率（<1 则滑得更短；约 0.5 约为原滑动距离一半） */
+const FLING_RELEASE_SCALE = 0.5;
+
 export default class HomeScene {
-  constructor({ width, height, safeTop, safeBottom, devToolsEnabled = false, handlers }) {
-    this.width = width;
-    this.height = height;
-    this.safeTop = safeTop;
-    this.safeBottom = safeBottom;
-    this.handlers = handlers;
-    this.devToolsEnabled = devToolsEnabled;
-    this.startedAt = nowMs();
-    this.buttons = {};
-    /** 最近一次绘制的首页头部内容底边界 y，供 Hero 下移；在首帧 `_drawHeader` 前不可用。 */
-    this._layoutHeaderBottomY = 0;
-    /** 标题连续点击计数（开发预览入口）。 */
-    this._devTitleTapCount = 0;
-    /** 上一次点击标题的时间戳（毫秒）。 */
-    this._devTitleLastTapAt = 0;
-    this.progress = {
-      currentLevel: 1,
-      unlockedLevel: 1,
-      coins: 0,
-      settings: { lowMotionMode: false },
+  /**
+   * @param {import('../main').MainLike} main
+   * @param {import('./sceneRouter').SceneRouterLike} router
+   * @param {object} _payload
+   */
+  constructor(main, router, _payload) {
+    this.main = main;
+    this.router = router;
+    /** @type {{ level: number; cx: number; cy: number; locked: boolean; cleared: boolean; current: boolean }[]} */
+    this._nodes = [];
+    /** @type {number} 世界坐标原点相对画布：内容上边缘在画布中的 Y（裁剪区顶端） */
+    this._scrollOriginTop = 0;
+    /** @type {number} 裁剪区内可视高度（逻辑像素） */
+    this._viewportInnerH = 400;
+    this._scrollY = 0;
+    /** 实际用于绘制/命中：惯性阶段向 _scrollY 缓插，减少锯齿感 */
+    this._scrollDrawY = 0;
+    /** @type {{ x:number; y:number}|null} */
+    this._touchStart = null;
+    this._lastFingerY = 0;
+    /** @type {number} 最近一次 touchMove 时刻（秒级时间戳，用于估速） */
+    this._lastFingerT = 0;
+    /** 惯性速度（px/s）：正值对应 scrollY 增大（内容下移） */
+    this._scrollVel = 0;
+    /** 手指是否在裁剪区内拖拽地图（与点房区分） */
+    this._fingerOnMap = false;
+    this._dragScroll = false;
+    /** @type {number} 在 max+LOCK 之外再虚拟多少关，用于无限向下滚动 */
+    this._tailExtra = 0;
+    /** @type {number} 装饰相位：当前房间光圈轻微呼吸 */
+    this._decorT = 0;
+    /** @type {{ x: number; y: number; w: number; h: number } | null} */
+    this._coinsPillHit = null;
+  }
+
+  /** @returns {number} 当前地图上绘制的最后一个房间编号 */
+  _roomCount() {
+    const maxLv = getMaxUnlockedLevel();
+    return maxLv + LOCK_PREVIEW + this._tailExtra;
+  }
+
+  /** 根据裁剪区与世界高度夹紧 `_scrollY` */
+  _clampScroll() {
+    const maxScr = this._maxScroll();
+    if (this._scrollY < 0) this._scrollY = 0;
+    else if (this._scrollY > maxScr) this._scrollY = maxScr;
+  }
+
+  /** 手指即将拖出内容底时批量追加虚拟关，保证可继续下滑 */
+  _maybeExpandTailIfNeeded() {
+    if (this._viewportInnerH <= 0) return;
+    const span = this._contentWorldHeight();
+    const viewportBottomWorld = this._scrollY + this._viewportInnerH;
+    const margin = HomeMapArt.HOME_STEP_Y * TAIL_EXPAND_MARGIN_STEPS;
+    if (viewportBottomWorld <= span - margin) return;
+    this._tailExtra += TAIL_CHUNK_LEVELS;
+    this.rebuildRoomNodes();
+    this._clampScroll();
+  }
+
+  /** 世界坐标系下的可滚动内容总高度（由节点上下留白与间距隐含） */
+  _contentWorldHeight() {
+    const n = this._roomCount();
+    if (n < 1) return HomeMapArt.HOME_PAD_TOP + HomeMapArt.HOME_PAD_BOT;
+    return HomeMapArt.nodeCenterY(n) + HomeMapArt.HOME_PAD_BOT;
+  }
+
+  enter(_payload) {
+    this._tailExtra = 0;
+    this.rebuildRoomNodes();
+    this._scrollTowardProgress();
+    this._dragScroll = false;
+    this._fingerOnMap = false;
+    this._touchStart = null;
+    this._scrollVel = 0;
+  }
+
+  /** 将进入场景时的视口对齐到解锁进度附近，便于接续挑战 */
+  _scrollTowardProgress() {
+    const maxLv = getMaxUnlockedLevel();
+    const focusY = HomeMapArt.nodeCenterY(maxLv);
+    this._scrollY = focusY - this._viewportInnerH * 0.52;
+    this._clampScroll();
+    this._scrollDrawY = this._scrollY;
+    this._scrollVel = 0;
+  }
+
+  /** @returns {number} */
+  _maxScroll() {
+    const span = this._contentWorldHeight();
+    return Math.max(0, span - this._viewportInnerH);
+  }
+
+  /** 根据最新解锁刷新节点元数据（尺寸变化时可再调用） */
+  rebuildRoomNodes() {
+    const w = this.main.screenW;
+    const maxLv = getMaxUnlockedLevel();
+    const cnt = this._roomCount();
+    this._nodes = [];
+    for (let level = 1; level <= cnt; level += 1) {
+      const cleared = maxLv > level;
+      const current = maxLv === level;
+      const locked = level > maxLv;
+      this._nodes.push({
+        level,
+        cx: HomeMapArt.nodeCenterX(w, level),
+        cy: HomeMapArt.nodeCenterY(level),
+        locked,
+        cleared,
+        current,
+      });
+    }
+  }
+
+  /**
+   * 背景柔光斑：增强层次，弱对比避免抢主内容。
+   *
+   * @param {CanvasRenderingContext2D} ctx
+   * @param {number} w
+   * @param {number} h
+   */
+  _drawAmbientOrbs(ctx, w, h) {
+    const drawOrb = (ox, oy, r, fill, alpha) => {
+      ctx.save();
+      ctx.globalAlpha = alpha;
+      const g = ctx.createRadialGradient(ox, oy, 0, ox, oy, r);
+      g.addColorStop(0, fill);
+      g.addColorStop(1, 'rgba(255,255,255,0)');
+      ctx.fillStyle = g;
+      ctx.beginPath();
+      ctx.arc(ox, oy, r, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.restore();
     };
+    drawOrb(w * 0.1, h * 0.08, 72, 'rgba(255, 182, 210, 0.55)', 0.7);
+    drawOrb(w * 0.9, h * 0.14, 58, 'rgba(170, 214, 255, 0.5)', 0.65);
+    drawOrb(w * 0.88, h * 0.62, 90, 'rgba(200, 230, 255, 0.35)', 0.5);
   }
 
-  /** 重置首页入场与待机动画。 */
-  show(progress) {
-    this.startedAt = nowMs();
-    if (progress) this.progress = progress;
+  /** @param {number} w @param {number} h */
+  _layoutTopBar(w, h) {
+    const ty = h * 0.094;
+    this._coinsPillHit = { x: w - 108, y: ty + 28, w: 98, h: 30 };
   }
 
-  /** 标题行上边 y（与胶囊同一水平带左侧，不占胶囊下方金币行）。 */
-  _titleRowTop() {
-    return PAGE_CONTENT_TOP;
-  }
+  /**
+   * 顶栏展示名「快乐大扫除」、标语与金币余额。
+   *
+   * @param {CanvasRenderingContext2D} ctx
+   * @param {number} w
+   * @param {number} h
+   */
+  _drawHero(ctx, w, h) {
+    this._layoutTopBar(w, h);
+    const brand = getActiveGameBrand();
+    const title = brand.displayName;
+    const slogan = brand.slogan;
 
-  /** 根据屏幕比例返回首页布局分档。 */
-  _getLayoutTier() {
-    const aspect = this.height / Math.max(this.width, 1);
-    if (this.height <= 700 || aspect < 1.72) return 'compact';
-    if (this.height >= 860 || aspect > 2.05) return 'tall';
-    return 'regular';
-  }
+    const ty = h * 0.096;
+    ctx.save();
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'middle';
+    ctx.font = 'bold 24px sans-serif';
+    ctx.fillStyle = 'rgba(255,255,255,0.52)';
+    ctx.fillText(title, w / 2 + 0.8, ty + 0.8);
+    ctx.fillStyle = Render.COLORS.textMain;
+    ctx.fillText(title, w / 2, ty);
 
-  /** 计算首页关键布局（主视觉、开始按钮、底部入口）以统一比例策略。 */
-  _getHomeLayout() {
-    const tier = this._getLayoutTier();
-    const featureSize = tier === 'compact' ? 72 : 78;
-    const featureBottomInset = tier === 'tall' ? 24 : 18;
-    const featureY = this.safeBottom - featureBottomInset - featureSize;
+    ctx.font = '13px sans-serif';
+    ctx.fillStyle = '#8D6E63';
+    let sloganShow = slogan;
+    while (sloganShow.length > 1 && ctx.measureText(sloganShow).width > w - 32) sloganShow = sloganShow.slice(0, -1);
+    if (sloganShow.length < slogan.length) sloganShow = `${sloganShow}…`;
+    ctx.fillText(sloganShow, w / 2, ty + 26);
 
-    const startH = tier === 'compact' ? 62 : 66;
-    const startW = this.width - 78;
-    const startX = 39;
-    const startToFeatureGap = tier === 'compact' ? 14 : 20;
-    const startY = featureY - startToFeatureGap - startH;
-
-    const headerGap = tier === 'compact' ? 8 : 12;
-    const headerBottom = typeof this._layoutHeaderBottomY === 'number' ? this._layoutHeaderBottomY : this._titleRowTop() + 100;
-    const heroTop = Math.max(
-      this.safeTop + (tier === 'compact' ? 80 : 88),
-      this.height * (tier === 'tall' ? 0.145 : 0.16),
-      headerBottom + headerGap,
-    );
-    const heroBottomGap = tier === 'compact' ? 22 : 30;
-    const heroBottom = startY - heroBottomGap;
-    const heroMinH = tier === 'compact' ? 170 : 196;
-    const heroMaxH = this.height * (tier === 'tall' ? 0.5 : 0.47);
-    const heroSpace = heroBottom - heroTop;
-    const heroH = heroSpace > 0
-      ? clamp(heroSpace, Math.min(heroMinH, heroSpace), heroMaxH)
-      : 120;
-
-    return {
-      tier,
-      hero: { y: heroTop, h: heroH },
-      start: { x: startX, y: startY, w: startW, h: startH },
-      feature: { y: featureY, size: featureSize },
-      unlockTextGap: tier === 'compact' ? 14 : 18,
-    };
-  }
-
-  /** 绘制首页。 */
-  draw(ctx) {
-    const w = this.width;
-    const h = this.height;
-    const t = this.progress.settings && this.progress.settings.lowMotionMode ? 0 : (nowMs() - this.startedAt) / 1000;
-    drawAppBackground(ctx, w, h);
-    this._drawHeader(ctx);
-    this._drawHero(ctx, t);
-    this._drawButtons(ctx);
-  }
-
-  /** 处理首页点击。 */
-  handleTouchStart(x, y) {
-    if (this.buttons.titleDevTap && hitRect(x, y, this.buttons.titleDevTap)) {
-      return this._handleDevTitleTap();
+    const cp = this._coinsPillHit;
+    if (cp) {
+      Render.pathRoundRect(ctx, cp.x, cp.y, cp.w, cp.h, 14);
+      const g = ctx.createLinearGradient(cp.x, cp.y, cp.x + cp.w, cp.y + cp.h);
+      g.addColorStop(0, '#FFFDE7');
+      g.addColorStop(1, '#FFD54F');
+      ctx.fillStyle = g;
+      ctx.fill();
+      ctx.strokeStyle = '#FF8F00';
+      ctx.lineWidth = 1.5;
+      ctx.stroke();
+      ctx.textAlign = 'left';
+      ctx.font = '12px sans-serif';
+      ctx.fillStyle = '#BF360C';
+      ctx.fillText('金币', cp.x + 10, cp.y + cp.h / 2);
+      ctx.font = 'bold 15px sans-serif';
+      ctx.textAlign = 'right';
+      ctx.fillText(`${getCoins()}`, cp.x + cp.w - 10, cp.y + cp.h / 2);
     }
-    if (hitRect(x, y, this.buttons.start)) {
-      this.handlers.onStartGame();
-      return 'start';
+    ctx.restore();
+  }
+
+  /** @returns {{ clipTop: number; viewportInnerH: number }} 与 draw 地图裁剪区一致，供 touchStart 判定 */
+  _mapClipFromScreenHeight(h) {
+    const footerReserve = 20;
+    const clipTop = Math.min(h - 100, Math.max(82, Math.floor(h * 0.185)));
+    const clipBot = h - footerReserve;
+    return { clipTop, viewportInnerH: clipBot - clipTop };
+  }
+
+  /** 藤蔓与关卡节点直接叠在全屏渐变上（无半透明地图底）。 */
+  _drawVineMap(ctx, w) {
+    HomeMapArt.drawVineRibbon(ctx, this._nodes, this._decorT * 0.45);
+    this._nodes.forEach((n) => {
+      HomeMapArt.drawHouseBadge(ctx, n, this._decorT);
+      HomeMapArt.drawHouseLevelLabel(ctx, n.cx, n.cy, n.level, n.locked);
+    });
+  }
+
+  /** @param {number} x @param {number} y */
+  onTouchStart(x, y) {
+    this.rebuildRoomNodes();
+    this._touchStart = { x, y };
+    this._lastFingerY = y;
+    this._dragScroll = false;
+    const clip = this._mapClipFromScreenHeight(this.main.screenH);
+    this._fingerOnMap = y >= clip.clipTop && y <= clip.clipTop + clip.viewportInnerH;
+    const nowMs = typeof performance !== 'undefined' ? performance.now() : Date.now();
+    this._lastFingerT = nowMs / 1000;
+    if (this._fingerOnMap) {
+      this._scrollVel = 0;
+      this._scrollDrawY = this._scrollY;
     }
-    if (this.buttons.skin && hitRect(x, y, this.buttons.skin)) {
-      this.handlers.onOpenSkin();
-      return 'skin';
+  }
+
+  /** @param {number} x @param {number} y */
+  onTouchMove(x, y) {
+    if (!this._fingerOnMap) return;
+    if (!this._touchStart) {
+      this._touchStart = { x, y };
+      this._lastFingerY = y;
+      const nowMs = typeof performance !== 'undefined' ? performance.now() : Date.now();
+      this._lastFingerT = nowMs / 1000;
     }
-    if (this.buttons.daily && hitRect(x, y, this.buttons.daily)) {
-      this.handlers.onOpenDailyChallenge();
-      return 'daily';
+    const nowMs = typeof performance !== 'undefined' ? performance.now() : Date.now();
+    const now = nowMs / 1000;
+    let dt = now - this._lastFingerT;
+    if (!Number.isFinite(dt) || dt <= 0) dt = 1 / 120;
+    if (dt > 0.065) dt = 0.065;
+    this._lastFingerT = now;
+
+    const dyFinger = y - this._lastFingerY;
+    this._lastFingerY = y;
+    if (Math.abs(y - this._touchStart.y) > 10 || Math.abs(x - this._touchStart.x) > 10) this._dragScroll = true;
+
+    this._scrollY -= dyFinger;
+    this._scrollDrawY = this._scrollY;
+
+    /** 手势瞬时速率与历史平滑，用于松手惯性 */
+    const instV = -(dyFinger / dt);
+    this._scrollVel = this._scrollVel * 0.72 + instV * 0.28;
+
+    this._clampScroll();
+    this._maybeExpandTailIfNeeded();
+
+    /** 撞到边界时清零速度分量，减轻边界抖动 */
+    const maxScr = this._maxScroll();
+    if (this._scrollY <= 0 && this._scrollVel < 0) this._scrollVel = 0;
+    else if (this._scrollY >= maxScr && this._scrollVel > 0) this._scrollVel = 0;
+  }
+
+  /** @param {number} dt */
+  update(dt) {
+    const t = typeof dt === 'number' && dt > 0 ? Math.min(dt, 0.05) : 1 / 60;
+    this._decorT += t;
+
+    if (!this._fingerOnMap) {
+      const maxScr = this._maxScroll();
+      if (Math.abs(this._scrollVel) > FLING_STOP_EPS && maxScr > 0.5) {
+        this._scrollY += this._scrollVel * t;
+        const beforeClamp = this._scrollY;
+        this._clampScroll();
+        const maxScr2 = this._maxScroll();
+        if (Math.abs(beforeClamp - this._scrollY) > 0.01) this._scrollVel *= 0.82;
+        this._scrollVel *= Math.pow(BASE_FLING_DRAG, t * 60);
+        if (this._scrollY <= 0 && this._scrollVel < 0) this._scrollVel = 0;
+        else if (this._scrollY >= maxScr2 && this._scrollVel > 0) this._scrollVel = 0;
+        if (Math.abs(this._scrollVel) < FLING_STOP_EPS) this._scrollVel = 0;
+      }
+
+      /** 惯性/静止阶段：绘制缓跟 physics，抚平 touch 低频采样带来的阶梯感 */
+      const lk = Math.min(1, SCROLL_DRAW_LERP * t);
+      this._scrollDrawY += (this._scrollY - this._scrollDrawY) * lk;
+      if (
+        Math.abs(this._scrollY - this._scrollDrawY) < 0.35 &&
+        Math.abs(this._scrollVel) < FLING_STOP_EPS
+      )
+        this._scrollDrawY = this._scrollY;
+      this._maybeExpandTailIfNeeded();
     }
-    if (this.buttons.settings && hitRect(x, y, this.buttons.settings)) {
-      this.handlers.onOpenSettings();
-      return 'settings';
+  }
+
+  /**
+   * @param {CanvasRenderingContext2D} ctx
+   * @param {number} w
+   * @param {number} h
+   */
+  draw(ctx, w, h) {
+    Render.fillHomeBackgroundGradient(ctx, w, h);
+    this._drawAmbientOrbs(ctx, w, h);
+    this._drawHero(ctx, w, h);
+
+    const clip = this._mapClipFromScreenHeight(h);
+    const { clipTop, viewportInnerH } = clip;
+    this._scrollOriginTop = clipTop;
+    this._viewportInnerH = viewportInnerH;
+
+    ctx.save();
+    ctx.beginPath();
+    ctx.rect(0, clipTop, w, viewportInnerH);
+    ctx.clip();
+    ctx.translate(0, this._scrollOriginTop - this._scrollDrawY);
+    this._drawVineMap(ctx, w);
+    ctx.restore();
+  }
+
+  /** @param {number} fx @param {number} fy 画布像素坐标 */
+  pickRoomFromScreen(fx, fy) {
+    this.rebuildRoomNodes();
+    const innerY = fy - this._scrollOriginTop + this._scrollDrawY;
+    const R = HomeMapArt.HOME_HIT_RADIUS;
+    const R2 = R * R;
+    for (let i = this._nodes.length - 1; i >= 0; i -= 1) {
+      const n = this._nodes[i];
+      if (n.locked) continue;
+      const dx = fx - n.cx;
+      const dy = innerY - n.cy;
+      if (dx * dx + dy * dy <= R2) return n.level;
     }
     return null;
   }
 
-  /** 连续点击标题进入开发预览；需在 main 开启 devToolsEnabled。 */
-  _handleDevTitleTap() {
-    if (!this.devToolsEnabled) return null;
-    const now = nowMs();
-    if (now - this._devTitleLastTapAt > DEV_TITLE_TAP_RESET_MS) this._devTitleTapCount = 0;
-    this._devTitleLastTapAt = now;
-    this._devTitleTapCount += 1;
-    if (this._devTitleTapCount >= DEV_TITLE_TAP_TARGET) {
-      this._devTitleTapCount = 0;
-      this.handlers.onOpenLevelPreview();
-      return 'levelPreview';
+  /** @param {{ ex: number; ey: number; dist: number; trail: { x: number; y: number }[] }|null} p */
+  onFingerEnd(p) {
+    const wasMap = this._fingerOnMap;
+    this._fingerOnMap = false;
+    if (wasMap) this._scrollVel *= FLING_RELEASE_SCALE;
+    if (!p) {
+      this._touchStart = null;
+      this._dragScroll = false;
+      return;
     }
-    return 'titleDevTap';
+    try {
+      if (!this._touchStart) return;
+
+      const movedFar = Math.hypot(p.ex - this._touchStart.x, p.ey - this._touchStart.y) > 18;
+      if (this._dragScroll || movedFar || (p.dist > 52 && p.trail.length > 22)) return;
+      const level = this.pickRoomFromScreen(p.ex, p.ey);
+      if (level != null) this.router.goto('game', { level });
+    } finally {
+      this._touchStart = null;
+      this._dragScroll = false;
+    }
   }
 
-  /** 绘制标题与金币条。 */
-  _drawHeader(ctx) {
-    const titleTop = this._titleRowTop();
-    const coinBarH = HEADER_ROW_H;
-    const coinTop = titleTop;
-
-    ctx.save();
-    ctx.fillStyle = THEME.text;
-    ctx.font = `bold ${Math.round(this.width * 0.096)}px sans-serif`;
-    ctx.textAlign = 'left';
-    ctx.textBaseline = 'middle';
-    ctx.lineWidth = 5;
-    ctx.strokeStyle = '#FFFFFF';
-    ctx.strokeText('扫扫小圆', 26, titleTop + HEADER_ROW_H / 2 + 2);
-    ctx.fillText('扫扫小圆', 26, titleTop + HEADER_ROW_H / 2 + 2);
-
-    // 隐藏开发入口判定区：命中标题区域连续点击 5 次进入预览（需 devToolsEnabled）。
-    this.buttons.titleDevTap = {
-      x: 10,
-      y: titleTop,
-      w: Math.min(Math.round(this.width * 0.55), 240),
-      h: HEADER_ROW_H,
-    };
-
-    const coinW = 108;
-    const coinX = this.width - HOME_COIN_BAR_RIGHT_INSET - coinW;
-
-    drawSoftCard(ctx, coinX, coinTop, coinW, coinBarH, 21);
-    drawCoinIcon(ctx, coinX + 24, coinTop + coinBarH / 2, 13);
-    ctx.fillStyle = THEME.text;
-    ctx.font = 'bold 18px sans-serif';
-    ctx.textAlign = 'left';
-    ctx.fillText(String(this.progress.coins), coinX + 46, coinTop + 22);
-    ctx.restore();
-
-    // 主视觉上移顶：避开标题与胶囊下方金币两行
-    this._layoutHeaderBottomY = titleTop + HEADER_ROW_H + 12;
-  }
-
-  /** 绘制半脏半净地板和机器人主视觉。 */
-  _drawHero(ctx, timeSec) {
-    const layout = this._getHomeLayout();
-    const margin = 22;
-    const y = layout.hero.y;
-    const h = layout.hero.h;
-    drawSoftCard(ctx, margin, y, this.width - margin * 2, h, 28);
-
-    ctx.save();
-    ctx.beginPath();
-    fillRoundRect(ctx, margin + 10, y + 10, this.width - margin * 2 - 20, h - 20, 24);
-    ctx.clip();
-    const half = this.width / 2;
-    ctx.fillStyle = '#BFA27F';
-    ctx.fillRect(margin, y, half - margin, h);
-    ctx.fillStyle = THEME.wood;
-    ctx.fillRect(half, y, half - margin, h);
-    ctx.strokeStyle = 'rgba(154, 122, 86, 0.22)';
-    ctx.lineWidth = 1;
-    for (let i = 0; i < 9; i += 1) {
-      const lineY = y + 22 + i * 42;
-      ctx.beginPath();
-      ctx.moveTo(margin + 12, lineY);
-      ctx.lineTo(this.width - margin - 12, lineY);
-      ctx.stroke();
-    }
-    for (let i = 0; i < 24; i += 1) {
-      const x = margin + 24 + detRand01(i * 9 + 1) * (half - margin - 48);
-      const dy = y + 28 + detRand01(i * 9 + 2) * (h - 70);
-      ctx.fillStyle = `rgba(90,70,48,${0.18 + detRand01(i * 9 + 3) * 0.22})`;
-      ctx.beginPath();
-      ctx.arc(x, dy, 3 + detRand01(i * 9 + 4) * 7, 0, Math.PI * 2);
-      ctx.fill();
-    }
-    for (let i = 0; i < 8; i += 1) {
-      const x = half + 28 + detRand01(i * 13 + 1) * (half - margin - 58);
-      const dy = y + 36 + detRand01(i * 13 + 2) * (h - 86);
-      ctx.fillStyle = 'rgba(255,255,255,0.78)';
-      ctx.beginPath();
-      ctx.moveTo(x, dy - 8);
-      ctx.lineTo(x + 4, dy - 2);
-      ctx.lineTo(x + 11, dy);
-      ctx.lineTo(x + 4, dy + 3);
-      ctx.lineTo(x, dy + 10);
-      ctx.lineTo(x - 4, dy + 3);
-      ctx.lineTo(x - 11, dy);
-      ctx.lineTo(x - 4, dy - 2);
-      ctx.closePath();
-      ctx.fill();
-    }
-    drawRobot(
-      ctx,
-      this.width * 0.5,
-      y + h * 0.62 + Math.sin(timeSec * 2.2) * 5,
-      Math.min(64, this.width * 0.17),
-      'happy',
-      0,
-      getSkinById(this.progress.selectedSkin),
-    );
-    ctx.restore();
-  }
-
-  /** 绘制开始按钮与次级入口。 */
-  _drawButtons(ctx) {
-    const layout = this._getHomeLayout();
-    const startX = layout.start.x;
-    const startW = layout.start.w;
-    const startH = layout.start.h;
-    const startY = layout.start.y;
-    this.buttons.start = { x: startX, y: startY, w: startW, h: startH };
-    const startLabel = this.progress.unlockedLevel > 1
-      ? `继续第 ${this.progress.currentLevel} 关`
-      : '开始打扫';
-    drawPrimaryButton(ctx, startX, startY, startW, startH, startLabel);
-
-    ctx.save();
-    ctx.fillStyle = THEME.muted;
-    ctx.font = 'bold 15px sans-serif';
-    ctx.textAlign = 'center';
-    ctx.textBaseline = 'middle';
-    ctx.fillText(`已解锁到第 ${this.progress.unlockedLevel} 关`, this.width / 2, startY - layout.unlockTextGap);
-    ctx.restore();
-
-    const labels = ['皮肤', '每日挑战', '设置'];
-    const iconTypes = ['skin', 'daily', 'settings'];
-    const size = layout.feature.size;
-    const gap = (this.width - size * 3) / 4;
-    const y = layout.feature.y;
-    ctx.save();
-    ctx.textAlign = 'center';
-    ctx.textBaseline = 'middle';
-    labels.forEach((label, i) => {
-      const x = gap + i * (size + gap);
-      if (i === 0) this.buttons.skin = { x, y, w: size, h: size };
-      if (i === 1) this.buttons.daily = { x, y, w: size, h: size };
-      if (i === 2) this.buttons.settings = { x, y, w: size, h: size };
-      drawSoftCard(ctx, x, y, size, size, 22);
-      this._drawFeatureIcon(ctx, iconTypes[i], x + size / 2, y + 29, i === 0 ? THEME.mint : i === 1 ? THEME.gold : '#B9A6FF');
-      ctx.fillStyle = THEME.text;
-      ctx.font = 'bold 14px sans-serif';
-      ctx.fillText(label, x + size / 2, y + 58);
-    });
-    ctx.restore();
-  }
-
-  /** 绘制首页底部功能入口图标。 */
-  _drawFeatureIcon(ctx, type, cx, cy, color) {
-    ctx.save();
-    ctx.fillStyle = color;
-    ctx.shadowColor = 'rgba(90, 62, 43, 0.16)';
-    ctx.shadowBlur = 8;
-    ctx.shadowOffsetY = 3;
-    fillRoundRect(ctx, cx - 22, cy - 18, 44, 36, 18);
-    ctx.shadowColor = 'transparent';
-    ctx.strokeStyle = 'rgba(255,255,255,0.88)';
-    ctx.lineWidth = 3;
-    ctx.stroke();
-    ctx.fillStyle = '#FFFFFF';
-    ctx.strokeStyle = '#FFFFFF';
-    ctx.lineWidth = 3;
-    ctx.lineCap = 'round';
-    ctx.lineJoin = 'round';
-    if (type === 'skin') {
-      ctx.beginPath();
-      ctx.arc(cx, cy, 9, 0, Math.PI * 2);
-      ctx.stroke();
-      ctx.beginPath();
-      ctx.arc(cx - 4, cy - 2, 1.5, 0, Math.PI * 2);
-      ctx.arc(cx + 4, cy - 2, 1.5, 0, Math.PI * 2);
-      ctx.fill();
-      ctx.beginPath();
-      ctx.moveTo(cx - 5, cy + 5);
-      ctx.quadraticCurveTo(cx, cy + 8, cx + 5, cy + 5);
-      ctx.stroke();
-    } else if (type === 'daily') {
-      fillRoundRect(ctx, cx - 10, cy - 10, 20, 20, 5);
-      ctx.fillStyle = color;
-      fillRoundRect(ctx, cx - 7, cy - 3, 14, 9, 3);
-      ctx.fillStyle = '#FFFFFF';
-      ctx.fillRect(cx - 7, cy - 7, 14, 2);
-      ctx.beginPath();
-      ctx.arc(cx + 2, cy + 2, 3, 0, Math.PI * 2);
-      ctx.fill();
-    } else {
-      for (let i = 0; i < 8; i += 1) {
-        const a = (Math.PI * 2 * i) / 8;
-        ctx.beginPath();
-        ctx.moveTo(cx + Math.cos(a) * 8, cy + Math.sin(a) * 8);
-        ctx.lineTo(cx + Math.cos(a) * 12, cy + Math.sin(a) * 12);
-        ctx.stroke();
-      }
-      ctx.beginPath();
-      ctx.arc(cx, cy, 7, 0, Math.PI * 2);
-      ctx.stroke();
-      ctx.beginPath();
-      ctx.arc(cx, cy, 2.5, 0, Math.PI * 2);
-      ctx.fill();
-    }
-    ctx.restore();
+  /** 取消轮指时复位手势状态 */
+  onTouchCancel() {
+    this._touchStart = null;
+    this._dragScroll = false;
+    this._fingerOnMap = false;
+    this._scrollVel = 0;
+    this._scrollDrawY = this._scrollY;
   }
 }
